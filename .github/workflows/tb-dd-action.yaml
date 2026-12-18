@@ -3,16 +3,13 @@ name: TB Download (qB-nox)
 on:
   workflow_dispatch:
     inputs:
-      upload_target:
-        description: "上传目标：release=Release 草稿分卷；onedrive=OneDrive 单文件（需 Secret）"
+      pack_format:
+        description: "打包格式"
         type: choice
-        default: release
+        default: 7z
         options:
-          - release
-          - onedrive
-  push:
-    paths:
-      - "tb/**"
+          - 7z
+          - tar
 
 permissions:
   contents: write
@@ -27,7 +24,7 @@ env:
   DOWNLOAD_TIMEOUT: "18000"
   PROGRESS_INTERVAL: "10"
   SPLIT_SIZE: "1900M"
-  UPLOAD_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_target || 'release' }}
+  PACK_FORMAT: ${{ inputs.pack_format || '7z' }}
 
 jobs:
   download:
@@ -52,8 +49,6 @@ jobs:
 
       - name: 检出仓库
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: 收集 tb 里的种子和链接
         run: |
@@ -62,15 +57,7 @@ jobs:
           : > /tmp/bt_input/files.txt
           : > /tmp/bt_input/urls.txt
 
-          if [ "${{ github.event_name }}" = "push" ] \
-             && [ -n "${{ github.event.before }}" ] \
-             && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            git -c core.quotePath=false diff --name-only \
-              "${{ github.event.before }}" "${{ github.sha }}" -- "$TB_DIR" \
-              > /tmp/bt_input/changed.txt || true
-          else
-            find "$TB_DIR" -maxdepth 1 -type f 2>/dev/null | sort > /tmp/bt_input/changed.txt || true
-          fi
+          find "$TB_DIR" -maxdepth 1 -type f 2>/dev/null | sort > /tmp/bt_input/changed.txt || true
 
           while IFS= read -r f; do
             [ -f "$f" ] || continue
@@ -100,12 +87,13 @@ jobs:
             exit 1
           fi
 
-      - name: 安装 qbittorrent-nox
+      - name: 安装 qbittorrent-nox 与 7z
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qbittorrent-nox
+          sudo apt-get install -y -qq qbittorrent-nox p7zip-full
           qbittorrent-nox --version
+          7z | head -n 3
 
       - name: 写入 qBittorrent WebAPI 下载驱动
         run: |
@@ -402,7 +390,7 @@ jobs:
           echo "===== 下载结束后存储空间 ====="
           df -h --total -x tmpfs -x devtmpfs
 
-      - name: 打包、分卷（或 OneDrive 单包）与校验
+      - name: 打包、分卷与校验
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -414,7 +402,10 @@ jobs:
           import subprocess
           import sys
 
-          target = os.environ.get("UPLOAD_TARGET", "release")
+          pack_format = os.environ.get("PACK_FORMAT", "7z")
+          if pack_format not in ("7z", "tar"):
+              sys.exit(f"不支持的打包格式: {pack_format}")
+
           items = json.load(open("/tmp/bt_result.json", encoding="utf-8"))
           out_dir = pathlib.Path("/tmp/pack")
           if out_dir.exists():
@@ -435,10 +426,14 @@ jobs:
               leaf = os.path.basename(cp)
               base = safe_name(it.get("name"), idx)
 
-              if target == "onedrive":
-                  tar_path = out_dir / f"{base}.tar"
-                  print(f"[tar] {cp} -> {tar_path}", flush=True)
-                  subprocess.run(["tar", "-cf", str(tar_path), "-C", parent, leaf], check=True)
+              if pack_format == "7z":
+                  archive = out_dir / f"{base}.7z"
+                  print(f"[7z] {cp} -> {archive}.001 ...", flush=True)
+                  subprocess.run(
+                      ["7z", "a", "-t7z", "-mx=0", "-v1900m", str(archive), leaf],
+                      cwd=parent,
+                      check=True,
+                  )
               else:
                   split_prefix = str(out_dir / f"{base}.tar.part-")
                   print(f"[tar+split] {cp} -> {split_prefix}000 ...", flush=True)
@@ -482,7 +477,6 @@ jobs:
           ls -lh /tmp/pack
 
       - name: 创建 Release 草稿并上传分卷
-        if: ${{ env.UPLOAD_TARGET != 'onedrive' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -493,41 +487,5 @@ jobs:
           gh release create "$TAG" "${ASSETS[@]}" \
             --draft \
             --title "$TAG" \
-            --notes "qBittorrent-nox 自动下载打包，run ${{ github.run_id }}"
-
-      - name: 可选：上传到 OneDrive（rclone，大文件不分卷）
-        if: ${{ env.UPLOAD_TARGET == 'onedrive' }}
-        env:
-          RCLONE_ONEDRIVE_TOKEN: ${{ secrets.RCLONE_ONEDRIVE_TOKEN }}
-          ONEDRIVE_DRIVE_ID: ${{ secrets.ONEDRIVE_DRIVE_ID }}
-        run: |
-          set -euo pipefail
-          if [ -z "${RCLONE_ONEDRIVE_TOKEN:-}" ]; then
-            echo "::error::UPLOAD_TARGET=onedrive 需要在仓库 Secrets 配置 RCLONE_ONEDRIVE_TOKEN"
-            exit 1
-          fi
-          if ! command -v rclone >/dev/null 2>&1; then
-            curl -fsSL https://rclone.org/install.sh | sudo bash
-          fi
-          mkdir -p "$HOME/.config/rclone"
-          python3 - <<'PY'
-          import os
-          import pathlib
-
-          lines = [
-              "[onedrive]",
-              "type = onedrive",
-              "drive_type = personal",
-              "token = " + os.environ["RCLONE_ONEDRIVE_TOKEN"].strip(),
-          ]
-          drive_id = os.environ.get("ONEDRIVE_DRIVE_ID", "").strip()
-          if drive_id:
-              lines.append("drive_id = " + drive_id)
-          pathlib.Path(os.path.expanduser("~/.config/rclone/rclone.conf")).write_text(
-              "\n".join(lines) + "\n", encoding="utf-8"
-          )
-          PY
-          DEST="onedrive:BT/bt-$(date -u +%Y%m%d-%H%M%S)-run-${{ github.run_number }}"
-          rclone copy /tmp/pack "$DEST" --progress --transfers 1 --checkers 2
-          rclone ls "$DEST"
+            --notes "qBittorrent-nox 自动下载打包，格式 ${PACK_FORMAT}，run ${{ github.run_id }}"
 #（注：内容由AI生成）
