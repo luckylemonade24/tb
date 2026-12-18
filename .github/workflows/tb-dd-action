@@ -1,0 +1,533 @@
+name: TB Download (qB-nox)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_target:
+        description: "上传目标：release=Release 草稿分卷；onedrive=OneDrive 单文件（需 Secret）"
+        type: choice
+        default: release
+        options:
+          - release
+          - onedrive
+  push:
+    paths:
+      - "tb/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bt-download-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TB_DIR: tb
+  QB_URL: http://127.0.0.1:8080
+  DOWNLOAD_TIMEOUT: "18000"
+  PROGRESS_INTERVAL: "10"
+  SPLIT_SIZE: "1900M"
+  UPLOAD_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_target || 'release' }}
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: 读取存储空间（总大小/剩余空间）
+        run: |
+          set -euo pipefail
+          echo "===== 所有挂载点 ====="
+          df -hT
+          echo
+          echo "===== 汇总（不含 tmpfs/devtmpfs） ====="
+          df -h --total -x tmpfs -x devtmpfs
+          echo
+          echo "===== 块设备 ====="
+          lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS 2>/dev/null || lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+          echo
+          echo "===== 根分区可用字节 ====="
+          python3 -c 'import shutil; u=shutil.disk_usage("/"); print(f"total={u.total} used={u.used} free={u.free} ({u.free/1024**3:.2f} GiB free)")'
+
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 收集 tb 里的种子和链接
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/bt_input
+          : > /tmp/bt_input/files.txt
+          : > /tmp/bt_input/urls.txt
+
+          if [ "${{ github.event_name }}" = "push" ] \
+             && [ -n "${{ github.event.before }}" ] \
+             && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            git -c core.quotePath=false diff --name-only \
+              "${{ github.event.before }}" "${{ github.sha }}" -- "$TB_DIR" \
+              > /tmp/bt_input/changed.txt || true
+          else
+            find "$TB_DIR" -maxdepth 1 -type f 2>/dev/null | sort > /tmp/bt_input/changed.txt || true
+          fi
+
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            case "${f,,}" in
+              *.torrent)
+                printf '%s\n' "$f" >> /tmp/bt_input/files.txt
+                ;;
+              *.txt)
+                sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$f" \
+                  | grep -Ev '^(#|$)' >> /tmp/bt_input/urls.txt || true
+                ;;
+            esac
+          done < /tmp/bt_input/changed.txt
+
+          if [ -s /tmp/bt_input/urls.txt ]; then
+            awk '!seen[$0]++' /tmp/bt_input/urls.txt > /tmp/bt_input/urls.unique
+            mv /tmp/bt_input/urls.unique /tmp/bt_input/urls.txt
+          fi
+
+          echo "种子文件："
+          cat /tmp/bt_input/files.txt
+          echo "链接："
+          cat /tmp/bt_input/urls.txt
+
+          if [ ! -s /tmp/bt_input/files.txt ] && [ ! -s /tmp/bt_input/urls.txt ]; then
+            echo "::error::tb/ 下没有找到可用的 .torrent 或 .txt 链接"
+            exit 1
+          fi
+
+      - name: 安装 qbittorrent-nox
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qbittorrent-nox
+          qbittorrent-nox --version
+
+      - name: 写入 qBittorrent WebAPI 下载驱动
+        run: |
+          set -euo pipefail
+          cat > /tmp/qb_driver.py <<'PY'
+          import http.cookiejar
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          BASE = os.environ.get("QB_URL", "http://127.0.0.1:8080").rstrip("/")
+          QB_USER = os.environ.get("QB_USER", "admin")
+          QB_PASS = os.environ.get("QB_PASS", "")
+          TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "18000"))
+          INTERVAL = int(os.environ.get("PROGRESS_INTERVAL", "10"))
+
+          files = [x.strip() for x in open("/tmp/bt_input/files.txt") if x.strip()]
+          urls = [x.strip() for x in open("/tmp/bt_input/urls.txt") if x.strip()]
+
+          cj = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+          def raw_request(path, data=None, headers=None):
+              hdrs = {"Referer": BASE + "/", "Origin": BASE}
+              hdrs.update(headers or {})
+              req = urllib.request.Request(BASE + path, data=data, headers=hdrs)
+              with opener.open(req, timeout=30) as resp:
+                  return resp.read()
+
+          def login():
+              body = urllib.parse.urlencode({"username": QB_USER, "password": QB_PASS}).encode()
+              req = urllib.request.Request(
+                  BASE + "/api/v2/auth/login",
+                  data=body,
+                  headers={
+                      "Referer": BASE + "/",
+                      "Origin": BASE,
+                      "Content-Type": "application/x-www-form-urlencoded",
+                  },
+              )
+              with opener.open(req, timeout=10) as resp:
+                  return resp.read().decode("utf-8", "replace").strip()
+
+          def multipart(fields=None, files_map=None):
+              boundary = "----qb" + uuid.uuid4().hex
+              out = []
+              for k, v in (fields or {}).items():
+                  out.append(
+                      (
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                          f"{v}\r\n"
+                      ).encode()
+                  )
+              for k, (filename, content) in (files_map or {}).items():
+                  out.append(
+                      (
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="{k}"; filename="{filename}"\r\n'
+                          f"Content-Type: application/x-bittorrent\r\n\r\n"
+                      ).encode()
+                      + content
+                      + b"\r\n"
+                  )
+              out.append(f"--{boundary}--\r\n".encode())
+              return b"".join(out), f"multipart/form-data; boundary={boundary}"
+
+          def post_form(path, fields):
+              body = urllib.parse.urlencode(fields).encode()
+              return raw_request(
+                  path, body, {"Content-Type": "application/x-www-form-urlencoded"}
+              ).decode("utf-8", "replace").strip()
+
+          def add_file(path):
+              content = open(path, "rb").read()
+              body, ctype = multipart(files_map={"torrents": (os.path.basename(path), content)})
+              return raw_request(
+                  "/api/v2/torrents/add", body, {"Content-Type": ctype}
+              ).decode("utf-8", "replace").strip()
+
+          def add_url(url):
+              body, ctype = multipart(fields={"urls": url})
+              return raw_request(
+                  "/api/v2/torrents/add", body, {"Content-Type": ctype}
+              ).decode("utf-8", "replace").strip()
+
+          def get_info():
+              return json.loads(raw_request("/api/v2/torrents/info").decode("utf-8", "replace"))
+
+          def fmt_speed(v):
+              try:
+                  v = float(v)
+              except Exception:
+                  v = 0.0
+              if v >= 1024 * 1024:
+                  return f"{v / 1024 / 1024:.2f} MiB/s"
+              if v >= 1024:
+                  return f"{v / 1024:.1f} KiB/s"
+              return f"{v:.0f} B/s"
+
+          # 等 WebUI 就绪并登录
+          login_err = ""
+          for _ in range(90):
+              try:
+                  r = login()
+                  if r == "Ok.":
+                      break
+                  login_err = repr(r)
+              except Exception as e:
+                  login_err = repr(e)
+              time.sleep(1)
+          else:
+              sys.exit(f"qB WebUI 登录失败: {login_err}")
+
+          added = 0
+          for f in files:
+              r = add_file(f)
+              print(f"[add torrent] {f} -> {r!r}", flush=True)
+              if not r.lower().startswith("ok"):
+                  sys.exit(f"添加种子失败: {f}: {r!r}")
+              added += 1
+
+          for u in urls:
+              r = add_url(u)
+              print(f"[add url] {u[:120]} -> {r!r}", flush=True)
+              if not r.lower().startswith("ok"):
+                  sys.exit(f"添加链接失败: {u[:120]}: {r!r}")
+              added += 1
+
+          if added == 0:
+              sys.exit("tb/ 中没有任务")
+
+          # 等任务进入列表
+          info = []
+          for _ in range(120):
+              try:
+                  info = get_info()
+                  if len(info) >= added:
+                      break
+              except Exception:
+                  pass
+              time.sleep(1)
+          if not info:
+              sys.exit("qB 任务列表为空")
+          if len(info) < added:
+              print(f"警告：成功提交 {added} 个，但 qB 当前只列出 {len(info)} 个（可能有重复种子）", flush=True)
+
+          try:
+              ver = raw_request("/api/v2/app/webapiVersion").decode("utf-8", "replace").strip()
+              vt = tuple(int(x) for x in re.findall(r"\d+", ver)[:2])
+          except Exception:
+              ver = "unknown"
+              vt = (2, 0)
+          stop_ep = "stop" if vt >= (2, 11) else "pause"
+          print(f"qB WebAPI version={ver}, stop endpoint={stop_ep}", flush=True)
+
+          def stop_torrent(h):
+              for ep in (stop_ep, "pause" if stop_ep == "stop" else "stop"):
+                  try:
+                      post_form(f"/api/v2/torrents/{ep}", {"hashes": h})
+                      return ep
+                  except Exception:
+                      continue
+              return None
+
+          start = time.time()
+          last_print = 0.0
+          stopped = set()
+
+          while True:
+              info = get_info()
+              now = time.time()
+
+              # 下载完成立即停止做种
+              for t in info:
+                  h = t.get("hash", "")
+                  prog = float(t.get("progress", 0))
+                  state = t.get("state", "")
+                  if prog >= 1.0 - 1e-9 and state not in ("pausedUP", "stoppedUP") and h not in stopped:
+                      ep = stop_torrent(h)
+                      stopped.add(h)
+                      print(f"[停止做种] {t.get('name', h)} -> {ep}", flush=True)
+
+              if now - last_print >= INTERVAL:
+                  last_print = now
+                  elapsed = int(now - start)
+                  dls = sum(float(t.get("dlspeed", 0)) for t in info)
+                  ups = sum(float(t.get("upspeed", 0)) for t in info)
+                  done = sum(1 for t in info if float(t.get("progress", 0)) >= 1.0 - 1e-9)
+                  print(
+                      f"\n[{elapsed:5d}s] {done}/{len(info)} done | "
+                      f"总 ↓ {fmt_speed(dls)} | 总 ↑ {fmt_speed(ups)}",
+                      flush=True,
+                  )
+                  for t in info:
+                      pct = float(t.get("progress", 0)) * 100
+                      name = (t.get("name") or t.get("hash") or "?")[:70]
+                      print(
+                          f"  {pct:6.2f}% | ↓ {fmt_speed(t.get('dlspeed', 0)):<11} "
+                          f"↑ {fmt_speed(t.get('upspeed', 0)):<11} "
+                          f"seed={t.get('num_seeds', 0)} peer={t.get('num_leechs', 0)} "
+                          f"{t.get('state', '')} | {name}",
+                          flush=True,
+                      )
+
+              if info and all(float(t.get("progress", 0)) >= 1.0 - 1e-9 for t in info):
+                  print("\n全部任务下载完成，停止做种并保存结果。", flush=True)
+                  break
+
+              if now - start > TIMEOUT:
+                  print(f"\n::error::下载超时（>{TIMEOUT}s），当前仍未完成。", flush=True)
+                  for t in info:
+                      print(
+                          f"  {float(t.get('progress', 0))*100:.2f}% {t.get('state', '')} "
+                          f"{t.get('name', '')}",
+                          flush=True,
+                      )
+                  sys.exit(1)
+
+              time.sleep(INTERVAL)
+
+          time.sleep(2)
+          result = []
+          for t in info:
+              cp = t.get("content_path") or os.path.join(
+                  t.get("save_path", ""), t.get("name", "")
+              )
+              result.append(
+                  {
+                      "hash": t.get("hash"),
+                      "name": t.get("name"),
+                      "save_path": t.get("save_path"),
+                      "content_path": cp,
+                      "size": t.get("size"),
+                  }
+              )
+          with open("/tmp/bt_result.json", "w", encoding="utf-8") as fp:
+              json.dump(result, fp, ensure_ascii=False, indent=2)
+          print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+          PY
+
+      - name: 启动 qbittorrent-nox 并下载（实时进度）
+        env:
+          DOWNLOAD_TIMEOUT: ${{ env.DOWNLOAD_TIMEOUT }}
+          PROGRESS_INTERVAL: ${{ env.PROGRESS_INTERVAL }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/qBittorrent" "$HOME/Downloads"
+          cat > "$HOME/.config/qBittorrent/qBittorrent.conf" <<'EOF'
+          [LegalNotice]
+          Accepted=true
+
+          [Preferences]
+          WebUI\Address=127.0.0.1
+          WebUI\Port=8080
+          EOF
+
+          stdbuf -oL -eL qbittorrent-nox --confirm-legal-notice > /tmp/qb.log 2>&1 &
+          QB_PID=$!
+          trap 'kill "$QB_PID" 2>/dev/null || true' EXIT
+
+          QB_USER="admin"
+          QB_PASS=""
+          for _ in $(seq 1 60); do
+            if grep -q "temporary password" /tmp/qb.log 2>/dev/null; then
+              line_user=$(sed -n 's/.*The WebUI administrator username is: *//p' /tmp/qb.log | tail -1)
+              line_pass=$(sed -n 's/.*temporary password is provided for this session: *//p' /tmp/qb.log | tail -1)
+              [ -n "$line_user" ] && QB_USER="$line_user"
+              [ -n "$line_pass" ] && QB_PASS="$line_pass"
+              [ -n "$QB_PASS" ] && break
+            fi
+            if ! kill -0 "$QB_PID" 2>/dev/null; then
+              echo "qBittorrent 提前退出，日志："
+              cat /tmp/qb.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+          if [ -z "$QB_PASS" ]; then
+            echo "没有解析到临时密码，尝试旧版默认密码 adminadmin"
+            QB_PASS="adminadmin"
+          fi
+
+          echo "qB WebUI 用户：$QB_USER"
+          export QB_URL QB_USER QB_PASS
+          python3 /tmp/qb_driver.py
+
+          echo "===== 下载结束后存储空间 ====="
+          df -h --total -x tmpfs -x devtmpfs
+
+      - name: 打包、分卷（或 OneDrive 单包）与校验
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          target = os.environ.get("UPLOAD_TARGET", "release")
+          items = json.load(open("/tmp/bt_result.json", encoding="utf-8"))
+          out_dir = pathlib.Path("/tmp/pack")
+          if out_dir.exists():
+              shutil.rmtree(out_dir)
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          def safe_name(name, idx):
+              s = re.sub(r"[^0-9A-Za-z._-]+", "_", name or "").strip("._-")
+              s = s[:90] or f"torrent_{idx}"
+              return f"{idx:02d}_{s}"
+
+          for idx, it in enumerate(items, 1):
+              cp = it.get("content_path") or ""
+              if not cp or not os.path.exists(cp):
+                  sys.exit(f"下载内容不存在: {cp}")
+              cp = cp.rstrip("/")
+              parent = os.path.dirname(cp)
+              leaf = os.path.basename(cp)
+              base = safe_name(it.get("name"), idx)
+
+              if target == "onedrive":
+                  tar_path = out_dir / f"{base}.tar"
+                  print(f"[tar] {cp} -> {tar_path}", flush=True)
+                  subprocess.run(["tar", "-cf", str(tar_path), "-C", parent, leaf], check=True)
+              else:
+                  split_prefix = str(out_dir / f"{base}.tar.part-")
+                  print(f"[tar+split] {cp} -> {split_prefix}000 ...", flush=True)
+                  p_tar = subprocess.Popen(
+                      ["tar", "-cf", "-", "-C", parent, leaf],
+                      stdout=subprocess.PIPE,
+                  )
+                  p_split = subprocess.Popen(
+                      ["split", "-b", os.environ.get("SPLIT_SIZE", "1900M"), "-d", "-a", "3", "-", split_prefix],
+                      stdin=p_tar.stdout,
+                  )
+                  assert p_tar.stdout is not None
+                  p_tar.stdout.close()
+                  rc_split = p_split.wait()
+                  rc_tar = p_tar.wait()
+                  if rc_tar != 0 or rc_split != 0:
+                      sys.exit(f"tar/split 失败: tar={rc_tar} split={rc_split}")
+
+              # 打包成功后删掉原始下载，释放 runner 空间
+              if os.path.isdir(cp):
+                  shutil.rmtree(cp)
+              else:
+                  os.remove(cp)
+
+          assets = sorted([p for p in out_dir.iterdir() if p.is_file()])
+          if not assets:
+              sys.exit("没有生成任何打包文件")
+
+          sums = subprocess.check_output(
+              ["sha256sum"] + [str(p) for p in assets], text=True
+          )
+          checksum = out_dir / "SHA256SUMS.txt"
+          checksum.write_text(sums, encoding="utf-8")
+          final_assets = sorted([p for p in out_dir.iterdir() if p.is_file()])
+          pathlib.Path("/tmp/pack_files.txt").write_text(
+              "\n".join(str(p) for p in final_assets), encoding="utf-8"
+          )
+          print(sums, flush=True)
+          print("打包完成：", ", ".join(p.name for p in final_assets), flush=True)
+          PY
+          ls -lh /tmp/pack
+
+      - name: 创建 Release 草稿并上传分卷
+        if: ${{ env.UPLOAD_TARGET != 'onedrive' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="bt-$(date -u +%Y%m%d-%H%M%S)-run-${{ github.run_number }}"
+          mapfile -t ASSETS < /tmp/pack_files.txt
+          echo "上传 ${#ASSETS[@]} 个文件到 Release 草稿：$TAG"
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --draft \
+            --title "$TAG" \
+            --notes "qBittorrent-nox 自动下载打包，run ${{ github.run_id }}"
+
+      - name: 可选：上传到 OneDrive（rclone，大文件不分卷）
+        if: ${{ env.UPLOAD_TARGET == 'onedrive' }}
+        env:
+          RCLONE_ONEDRIVE_TOKEN: ${{ secrets.RCLONE_ONEDRIVE_TOKEN }}
+          ONEDRIVE_DRIVE_ID: ${{ secrets.ONEDRIVE_DRIVE_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RCLONE_ONEDRIVE_TOKEN:-}" ]; then
+            echo "::error::UPLOAD_TARGET=onedrive 需要在仓库 Secrets 配置 RCLONE_ONEDRIVE_TOKEN"
+            exit 1
+          fi
+          if ! command -v rclone >/dev/null 2>&1; then
+            curl -fsSL https://rclone.org/install.sh | sudo bash
+          fi
+          mkdir -p "$HOME/.config/rclone"
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          lines = [
+              "[onedrive]",
+              "type = onedrive",
+              "drive_type = personal",
+              "token = " + os.environ["RCLONE_ONEDRIVE_TOKEN"].strip(),
+          ]
+          drive_id = os.environ.get("ONEDRIVE_DRIVE_ID", "").strip()
+          if drive_id:
+              lines.append("drive_id = " + drive_id)
+          pathlib.Path(os.path.expanduser("~/.config/rclone/rclone.conf")).write_text(
+              "\n".join(lines) + "\n", encoding="utf-8"
+          )
+          PY
+          DEST="onedrive:BT/bt-$(date -u +%Y%m%d-%H%M%S)-run-${{ github.run_number }}"
+          rclone copy /tmp/pack "$DEST" --progress --transfers 1 --checkers 2
+          rclone ls "$DEST"
+#（注：内容由AI生成）
