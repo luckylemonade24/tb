@@ -213,6 +213,18 @@ jobs:
           else:
               sys.exit(f"qB WebUI 登录失败: {login_err}")
 
+          post_form(
+              "/api/v2/app/setPreferences",
+              {
+                  "json": json.dumps(
+                      {
+                          "add_trackers_url": "https://cf.trackerslist.com/all.txt",
+                          "add_trackers_from_url_enabled": True,
+                      }
+                  )
+              },
+          )
+
           added = 0
           for f in files:
               r = add_file(f)
