@@ -1,0 +1,550 @@
+name: TB D Per Seed (qB-nox)fitler
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+env:
+  TB_DIR: tb
+  DOWNLOAD_TIMEOUT: "18000"
+  PROGRESS_INTERVAL: "10"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.scan.outputs.matrix }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 扫描种子和链接
+        id: scan
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          tb = pathlib.Path(os.environ["TB_DIR"])
+          items = []
+          seen_urls = set()
+
+          for p in sorted(tb.glob("*.torrent")):
+              if p.is_file():
+                  items.append({
+                      "idx": f"{len(items) + 1:03d}",
+                      "kind": "file",
+                      "value": str(p),
+                      "label": p.name,
+                  })
+
+          for p in sorted(tb.glob("*.txt")):
+              if not p.is_file():
+                  continue
+              for raw in p.read_text(encoding="utf-8-sig").splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  if line in seen_urls:
+                      continue
+                  seen_urls.add(line)
+                  items.append({
+                      "idx": f"{len(items) + 1:03d}",
+                      "kind": "url",
+                      "value": line,
+                      "label": line[:80],
+                  })
+
+          if not items:
+              raise SystemExit("tb/ 下没有找到可用的 .torrent 或 .txt 链接")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("matrix=" + json.dumps({"include": items}, ensure_ascii=False) + "\n")
+
+          print(f"共 {len(items)} 个独立任务，将并行执行：")
+          for it in items:
+              print(f"  [{it['idx']}] {it['kind']} {it['label']}")
+          PY
+
+  download:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      ITEM_KIND: ${{ matrix.kind }}
+      ITEM_VALUE: ${{ matrix.value }}
+      ITEM_IDX: ${{ matrix.idx }}
+      ITEM_LABEL: ${{ matrix.label }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      QB_URL: http://127.0.0.1:8080
+      INCLUDE_PATTERNS: |
+        DVDRip.MKV.720x480.RAW
+
+    steps:
+      - name: 读取存储空间
+        run: |
+          set -euo pipefail
+          df -h --total -x tmpfs -x devtmpfs
+          python3 -c 'import shutil; u=shutil.disk_usage("/"); print(f"total={u.total} used={u.used} free={u.free} ({u.free/1024**3:.2f} GiB free)")'
+
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 qbittorrent-nox 与 7z
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qbittorrent-nox p7zip-full
+          qbittorrent-nox --version
+          7z | head -n 3
+
+      - name: 启动 qbittorrent-nox 并下载单个任务
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/qBittorrent" "$HOME/Downloads"
+          cat > "$HOME/.config/qBittorrent/qBittorrent.conf" <<'EOF'
+          [LegalNotice]
+          Accepted=true
+
+          [Preferences]
+          WebUI\Address=127.0.0.1
+          WebUI\Port=8080
+
+          [BitTorrent]
+          Session\QueueingSystemEnabled=false
+          EOF
+
+          stdbuf -oL -eL qbittorrent-nox --confirm-legal-notice > /tmp/qb.log 2>&1 &
+          QB_PID=$!
+          trap 'kill "$QB_PID" 2>/dev/null || true' EXIT
+
+          QB_USER="admin"
+          QB_PASS=""
+          for _ in $(seq 1 60); do
+            if grep -q "temporary password" /tmp/qb.log 2>/dev/null; then
+              line_user=$(sed -n 's/.*The WebUI administrator username is: *//p' /tmp/qb.log | tail -1)
+              line_pass=$(sed -n 's/.*temporary password is provided for this session: *//p' /tmp/qb.log | tail -1)
+              [ -n "$line_user" ] && QB_USER="$line_user"
+              [ -n "$line_pass" ] && QB_PASS="$line_pass"
+              [ -n "$QB_PASS" ] && break
+            fi
+            if ! kill -0 "$QB_PID" 2>/dev/null; then
+              echo "qBittorrent 提前退出，日志："
+              cat /tmp/qb.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+          if [ -z "$QB_PASS" ]; then
+            echo "没有解析到临时密码，尝试默认密码 adminadmin"
+            QB_PASS="adminadmin"
+          fi
+
+          export QB_USER QB_PASS
+          python3 - <<'PY'
+          import http.cookiejar
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          BASE = os.environ.get("QB_URL", "http://127.0.0.1:8080").rstrip("/")
+          QB_USER = os.environ.get("QB_USER", "admin")
+          QB_PASS = os.environ.get("QB_PASS", "")
+          TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "18000"))
+          INTERVAL = int(os.environ.get("PROGRESS_INTERVAL", "10"))
+          KIND = os.environ["ITEM_KIND"]
+          VALUE = os.environ["ITEM_VALUE"]
+          IDX = os.environ["ITEM_IDX"]
+
+          cj = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+          def raw_request(path, data=None, headers=None):
+              hdrs = {"Referer": BASE + "/", "Origin": BASE}
+              hdrs.update(headers or {})
+              req = urllib.request.Request(BASE + path, data=data, headers=hdrs)
+              with opener.open(req, timeout=30) as resp:
+                  return resp.read()
+
+          def login():
+              body = urllib.parse.urlencode({"username": QB_USER, "password": QB_PASS}).encode()
+              req = urllib.request.Request(
+                  BASE + "/api/v2/auth/login",
+                  data=body,
+                  headers={
+                      "Referer": BASE + "/",
+                      "Origin": BASE,
+                      "Content-Type": "application/x-www-form-urlencoded",
+                  },
+              )
+              with opener.open(req, timeout=10) as resp:
+                  return resp.read().decode("utf-8", "replace").strip()
+
+          def multipart(fields=None, files_map=None):
+              boundary = "----qb" + uuid.uuid4().hex
+              out = []
+              for k, v in (fields or {}).items():
+                  out.append(
+                      (
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                          f"{v}\r\n"
+                      ).encode()
+                  )
+              for k, (filename, content) in (files_map or {}).items():
+                  out.append(
+                      (
+                          f"--{boundary}\r\n"
+                          f'Content-Disposition: form-data; name="{k}"; filename="{filename}"\r\n'
+                          f"Content-Type: application/x-bittorrent\r\n\r\n"
+                      ).encode()
+                      + content
+                      + b"\r\n"
+                  )
+              out.append(f"--{boundary}--\r\n".encode())
+              return b"".join(out), f"multipart/form-data; boundary={boundary}"
+
+          def post_form(path, fields):
+              body = urllib.parse.urlencode(fields).encode()
+              return raw_request(
+                  path, body, {"Content-Type": "application/x-www-form-urlencoded"}
+              ).decode("utf-8", "replace").strip()
+
+          def add_file(path):
+              content = open(path, "rb").read()
+              body, ctype = multipart(files_map={"torrents": (os.path.basename(path), content)})
+              return raw_request(
+                  "/api/v2/torrents/add", body, {"Content-Type": ctype}
+              ).decode("utf-8", "replace").strip()
+
+          def add_url(url):
+              body, ctype = multipart(fields={"urls": url})
+              return raw_request(
+                  "/api/v2/torrents/add", body, {"Content-Type": ctype}
+              ).decode("utf-8", "replace").strip()
+
+          def get_info():
+              return json.loads(raw_request("/api/v2/torrents/info").decode("utf-8", "replace"))
+
+          def get_files(h):
+              qs = urllib.parse.urlencode({"hash": h})
+              return json.loads(raw_request("/api/v2/torrents/files?" + qs).decode("utf-8", "replace"))
+
+          def set_file_prio(h, ids, priority):
+              post_form(
+                  "/api/v2/torrents/filePrio",
+                  {
+                      "hash": h,
+                      "id": "|".join(str(i) for i in ids),
+                      "priority": str(priority),
+                  },
+              )
+
+          def fmt_speed(v):
+              try:
+                  v = float(v)
+              except Exception:
+                  v = 0.0
+              if v >= 1024 * 1024:
+                  return f"{v / 1024 / 1024:.2f} MiB/s"
+              if v >= 1024:
+                  return f"{v / 1024:.1f} KiB/s"
+              return f"{v:.0f} B/s"
+
+          # 等 WebUI 就绪并登录
+          login_err = ""
+          for _ in range(90):
+              try:
+                  r = login()
+                  if r == "Ok.":
+                      break
+                  login_err = repr(r)
+              except Exception as e:
+                  login_err = repr(e)
+              time.sleep(1)
+          else:
+              sys.exit(f"qB WebUI 登录失败: {login_err}")
+
+          # 自动补充公开 tracker；队列关闭，单个任务也不受队列限制
+          post_form(
+              "/api/v2/app/setPreferences",
+              {
+                  "json": json.dumps(
+                      {
+                          "add_trackers_url": "https://cf.trackerslist.com/all.txt",
+                          "add_trackers_from_url_enabled": True,
+                          "queueing_system_enabled": False,
+                      }
+                  )
+              },
+          )
+
+          if KIND == "file":
+              r = add_file(VALUE)
+          elif KIND == "url":
+              r = add_url(VALUE)
+          else:
+              sys.exit(f"未知任务类型: {KIND}")
+          print(f"[{IDX}] add {KIND}: {r!r}", flush=True)
+          if not r.lower().startswith("ok"):
+              sys.exit(f"添加任务失败: {VALUE!r}: {r!r}")
+
+          info = []
+          for _ in range(120):
+              try:
+                  info = get_info()
+                  if info:
+                      break
+              except Exception:
+                  pass
+              time.sleep(1)
+          if not info:
+              sys.exit("qB 任务列表为空")
+
+          # 只下载匹配 INCLUDE_PATTERNS 的文件；不匹配的文件优先级设为 0
+          patterns = [
+              x.strip()
+              for x in os.environ.get("INCLUDE_PATTERNS", "").splitlines()
+              if x.strip() and not x.strip().startswith("#")
+          ]
+          if patterns:
+              h = info[0].get("hash", "")
+              files = []
+              for _ in range(180):
+                  try:
+                      files = get_files(h)
+                      if files:
+                          break
+                  except Exception:
+                      pass
+                  time.sleep(1)
+              if not files:
+                  sys.exit("无法读取该种子的文件列表")
+
+              selected = [
+                  f["index"]
+                  for f in files
+                  if any(p in (f.get("name") or "") for p in patterns)
+              ]
+              if not selected:
+                  print("没有文件匹配 INCLUDE_PATTERNS，种子内文件示例：", flush=True)
+                  for f in files[:80]:
+                      print("  " + (f.get("name") or ""), flush=True)
+                  sys.exit("过滤条件未匹配到任何文件")
+
+              all_ids = [f["index"] for f in files]
+              set_file_prio(h, all_ids, 0)
+              set_file_prio(h, selected, 1)
+              print(
+                  f"[{IDX}] 已过滤：共 {len(files)} 个文件，只下载 {len(selected)} 个",
+                  flush=True,
+              )
+              for f in files:
+                  if f["index"] in selected:
+                      print("  + " + (f.get("name") or ""), flush=True)
+
+          try:
+              ver = raw_request("/api/v2/app/webapiVersion").decode("utf-8", "replace").strip()
+              vt = tuple(int(x) for x in re.findall(r"\d+", ver)[:2])
+          except Exception:
+              ver = "unknown"
+              vt = (2, 0)
+          stop_ep = "stop" if vt >= (2, 11) else "pause"
+          print(f"[{IDX}] qB WebAPI version={ver}, stop endpoint={stop_ep}", flush=True)
+
+          def stop_torrent(h):
+              for ep in (stop_ep, "pause" if stop_ep == "stop" else "stop"):
+                  try:
+                      post_form(f"/api/v2/torrents/{ep}", {"hashes": h})
+                      return ep
+                  except Exception:
+                      continue
+              return None
+
+          start = time.time()
+          last_print = 0.0
+          stopped = set()
+
+          while True:
+              info = get_info()
+              now = time.time()
+
+              for t in info:
+                  h = t.get("hash", "")
+                  prog = float(t.get("progress", 0))
+                  state = t.get("state", "")
+                  if prog >= 1.0 - 1e-9 and state not in ("pausedUP", "stoppedUP") and h not in stopped:
+                      ep = stop_torrent(h)
+                      stopped.add(h)
+                      print(f"[{IDX}] 下载完成，停止做种：{t.get('name', h)} -> {ep}", flush=True)
+
+              if now - last_print >= INTERVAL:
+                  last_print = now
+                  elapsed = int(now - start)
+                  dls = sum(float(t.get("dlspeed", 0)) for t in info)
+                  ups = sum(float(t.get("upspeed", 0)) for t in info)
+                  done = sum(1 for t in info if float(t.get("progress", 0)) >= 1.0 - 1e-9)
+                  print(
+                      f"\n[{IDX}][{elapsed:5d}s] {done}/{len(info)} done | "
+                      f"总 ↓ {fmt_speed(dls)} | 总 ↑ {fmt_speed(ups)}",
+                      flush=True,
+                  )
+                  for t in info:
+                      pct = float(t.get("progress", 0)) * 100
+                      name = (t.get("name") or t.get("hash") or "?")[:70]
+                      print(
+                          f"  {pct:6.2f}% | ↓ {fmt_speed(t.get('dlspeed', 0)):<11} "
+                          f"↑ {fmt_speed(t.get('upspeed', 0)):<11} "
+                          f"seed={t.get('num_seeds', 0)} peer={t.get('num_leechs', 0)} "
+                          f"{t.get('state', '')} | {name}",
+                          flush=True,
+                      )
+
+              if info and all(float(t.get("progress", 0)) >= 1.0 - 1e-9 for t in info):
+                  print(f"\n[{IDX}] 下载完成，立即进入打包上传。", flush=True)
+                  break
+
+              if now - start > TIMEOUT:
+                  print(f"\n::error::[{IDX}] 下载超时（>{TIMEOUT}s）", flush=True)
+                  for t in info:
+                      print(
+                          f"  {float(t.get('progress', 0))*100:.2f}% {t.get('state', '')} "
+                          f"{t.get('name', '')}",
+                          flush=True,
+                      )
+                  sys.exit(1)
+
+              time.sleep(INTERVAL)
+
+          time.sleep(2)
+          result = []
+          for t in info:
+              cp = t.get("content_path") or os.path.join(
+                  t.get("save_path", ""), t.get("name", "")
+              )
+              result.append(
+                  {
+                      "hash": t.get("hash"),
+                      "name": t.get("name"),
+                      "save_path": t.get("save_path"),
+                      "content_path": cp,
+                      "size": t.get("size"),
+                  }
+              )
+          with open("/tmp/bt_result.json", "w", encoding="utf-8") as fp:
+              json.dump(result, fp, ensure_ascii=False, indent=2)
+          print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+          PY
+
+          echo "===== 下载结束后存储空间 ====="
+          df -h --total -x tmpfs -x devtmpfs
+
+      - name: 7z分包并创建该种子的独立草稿 Release
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          idx = os.environ["ITEM_IDX"]
+          kind = os.environ.get("ITEM_KIND", "")
+          value = os.environ.get("ITEM_VALUE", "")
+          fallback_name = os.environ.get("ITEM_LABEL", "") or "torrent"
+
+          items = json.load(open("/tmp/bt_result.json", encoding="utf-8"))
+          if not items:
+              sys.exit("没有下载结果")
+          torrent_name = items[0].get("name") or fallback_name
+          out_dir = pathlib.Path("/tmp/pack")
+          if out_dir.exists():
+              shutil.rmtree(out_dir)
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          def safe_name(name):
+              s = re.sub(r"[^0-9A-Za-z._-]+", "_", name or "").strip("._-")
+              s = s[:90] or "torrent"
+              return f"{idx}_{s}"
+
+          for it in items:
+              cp = it.get("content_path") or ""
+              if not cp or not os.path.exists(cp):
+                  sys.exit(f"下载内容不存在: {cp}")
+              cp = cp.rstrip("/")
+              parent = os.path.dirname(cp)
+              leaf = os.path.basename(cp)
+              base = safe_name(it.get("name"))
+
+              archive = out_dir / f"{base}.7z"
+              print(f"[7z] {cp} -> {archive}.001 ...", flush=True)
+              subprocess.run(
+                  ["7z", "a", "-t7z", "-mx=0", "-v1900m", str(archive), leaf],
+                  cwd=parent,
+                  check=True,
+              )
+
+              if os.path.isdir(cp):
+                  shutil.rmtree(cp)
+              else:
+                  os.remove(cp)
+
+          assets = sorted([p for p in out_dir.iterdir() if p.is_file()])
+          if not assets:
+              sys.exit("没有生成任何打包文件")
+
+          final_assets = sorted([p for p in out_dir.iterdir() if p.is_file()])
+          pathlib.Path("/tmp/pack_files.txt").write_text(
+              "\n".join(str(p) for p in final_assets), encoding="utf-8"
+          )
+
+          run_number = os.environ.get("GITHUB_RUN_NUMBER", "0")
+          run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+          release_tag = f"bt-r{run_number}-a{run_attempt}-{idx}"
+          pathlib.Path("/tmp/release_tag.txt").write_text(release_tag, encoding="utf-8")
+          pathlib.Path("/tmp/release_title.txt").write_text(torrent_name, encoding="utf-8")
+
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          run_id = os.environ.get("GITHUB_RUN_ID", "")
+          run_url = f"{server}/{repo}/actions/runs/{run_id}" if repo and run_id else ""
+          notes = "\n".join([
+              f"- 种子名称：{torrent_name}",
+              f"- 任务编号：{idx}",
+              f"- 来源类型：{kind}",
+              f"- 来源：{value}",
+              f"- 打包：7z 分卷，每卷 1900M",
+              f"- 工作流运行：{run_url}",
+              "",
+          ])
+          pathlib.Path("/tmp/release_notes.md").write_text(notes, encoding="utf-8")
+
+          print(f"[{idx}] 打包完成：", ", ".join(p.name for p in final_assets), flush=True)
+          print(f"[{idx}] 独立草稿 Release：{release_tag} / 标题：{torrent_name}", flush=True)
+          PY
+
+          TITLE="$(cat /tmp/release_title.txt)"
+          TAG="$(cat /tmp/release_tag.txt)"
+          mapfile -t ASSETS < /tmp/pack_files.txt
+          echo "为该种子创建独立草稿 Release：$TITLE ($TAG)"
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --draft \
+            --title "$TITLE" \
+            --notes-file /tmp/release_notes.md
+#（注：内容由AI生成）
